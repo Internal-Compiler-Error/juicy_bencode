@@ -29,6 +29,7 @@ use nom::{
     Err, IResult, ParseTo, Parser,
 };
 use std::collections::BTreeMap;
+use std::fmt;
 
 fn is_non_zero_num(c: u8) -> bool {
     [b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9'].contains(&c)
@@ -136,7 +137,7 @@ fn bencode_value(input: &[u8]) -> IResult<&[u8], BencodeItemView<'_>> {
 /// not fit inside the memory.
 ///
 /// See [`BencodeItem`] for an owned version of this tree.
-#[derive(Debug, Ord, Clone, PartialOrd, Eq, PartialEq, Hash)]
+#[derive(Ord, Clone, PartialOrd, Eq, PartialEq, Hash)]
 pub enum BencodeItemView<'a> {
     // TODO: technically the specification doesn't say any limits on the integer size, need to switch
     // to an infinite size one
@@ -157,7 +158,7 @@ pub enum BencodeItemView<'a> {
 
 /// Owned version of [`BencodeItemView`], for when the parsed value must outlive the input
 /// buffer. Obtained via [`BencodeItemView::into_owned`].
-#[derive(Debug, Ord, Clone, PartialOrd, Eq, PartialEq, Hash)]
+#[derive(Ord, Clone, PartialOrd, Eq, PartialEq, Hash)]
 pub enum BencodeItem {
     /// Same as [`BencodeItemView::Integer`]
     Integer(i64),
@@ -194,6 +195,60 @@ impl<'a> BencodeItemView<'a> {
 impl<'a> From<BencodeItemView<'a>> for BencodeItem {
     fn from(view: BencodeItemView<'a>) -> Self {
         view.into_owned()
+    }
+}
+
+// Formats a byte slice as b"..." using Rust escape sequences for non-printable/non-ASCII bytes.
+struct BytesDebug<'a>(&'a [u8]);
+
+impl fmt::Debug for BytesDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("b\"")?;
+        for &b in self.0 {
+            write!(f, "{}", std::ascii::escape_default(b))?;
+        }
+        f.write_str("\"")
+    }
+}
+
+// Formats a BTreeMap whose keys are byte slices (or deref to one) using BytesDebug for keys.
+struct DictDebug<'a, K, V>(&'a BTreeMap<K, V>);
+
+impl<K: AsRef<[u8]>, V: fmt::Debug> fmt::Debug for DictDebug<'_, K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut m = f.debug_map();
+        for (k, v) in self.0 {
+            m.entry(&BytesDebug(k.as_ref()), v);
+        }
+        m.finish()
+    }
+}
+
+impl fmt::Debug for BencodeItemView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BencodeItemView::Integer(i) => f.debug_tuple("Integer").field(i).finish(),
+            BencodeItemView::ByteString(b) => {
+                f.debug_tuple("ByteString").field(&BytesDebug(b)).finish()
+            }
+            BencodeItemView::List(l) => f.debug_tuple("List").field(l).finish(),
+            BencodeItemView::Dictionary(d) => {
+                f.debug_tuple("Dictionary").field(&DictDebug(d)).finish()
+            }
+        }
+    }
+}
+
+impl fmt::Debug for BencodeItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BencodeItem::Integer(i) => f.debug_tuple("Integer").field(i).finish(),
+            BencodeItem::ByteString(b) => {
+                f.debug_tuple("ByteString").field(&BytesDebug(b)).finish()
+            }
+            BencodeItem::List(l) => f.debug_tuple("List").field(l).finish(),
+            BencodeItem::Dictionary(d) => f.debug_tuple("Dictionary").field(&DictDebug(d)).finish(),
+        }
     }
 }
 
@@ -363,6 +418,38 @@ mod tests {
         let mut inner = BTreeMap::new();
         inner.insert(b"foo".to_vec(), BencodeItem::Integer(42));
         assert_eq!(vec![BencodeItem::Dictionary(inner)], owned);
+    }
+
+    #[test]
+    fn debug_ascii_byte_string() {
+        let item = BencodeItemView::ByteString(b"spam");
+        assert_eq!(format!("{:?}", item), r#"ByteString(b"spam")"#);
+    }
+
+    #[test]
+    fn debug_binary_byte_string() {
+        let item = BencodeItemView::ByteString(b"\xde\xad\xbe\xef");
+        assert_eq!(format!("{:?}", item), r#"ByteString(b"\xde\xad\xbe\xef")"#);
+    }
+
+    #[test]
+    fn debug_mixed_byte_string() {
+        let item = BencodeItemView::ByteString(b"hello\x00world");
+        assert_eq!(format!("{:?}", item), r#"ByteString(b"hello\x00world")"#);
+    }
+
+    #[test]
+    fn debug_dict_keys_are_byte_strings() {
+        let (_, parsed) = parse_bencode_dict(b"d3:bar4:spam3:fooi42ee").unwrap();
+        let s = format!("{:?}", BencodeItemView::Dictionary(parsed));
+        assert!(
+            s.contains(r#"b"bar""#),
+            "dict key should appear as b\"bar\", got: {s}"
+        );
+        assert!(
+            s.contains(r#"b"foo""#),
+            "dict key should appear as b\"foo\", got: {s}"
+        );
     }
 
     #[test]
