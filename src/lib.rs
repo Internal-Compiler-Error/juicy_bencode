@@ -24,7 +24,7 @@ use nom::{
     bytes::complete::{tag, take, take_while, take_while1},
     character::complete::{char, digit0, i64, u64},
     combinator::{complete, map, recognize},
-    multi::many1,
+    multi::many0,
     sequence::{delimited, pair, preceded, terminated},
     Err, IResult, ParseTo, Parser,
 };
@@ -76,7 +76,7 @@ pub fn parse_bencode_string(input: &[u8]) -> IResult<&[u8], &[u8]> {
 /// Although the functions are exposed directly, it's unsuitable to be used directly in most cases,
 /// it's provided for quick and dirty convenience only.
 pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_>>> {
-    let list_elems = many1(bencode_value);
+    let list_elems = many0(bencode_value);
 
     delimited(tag("l"), list_elems, tag("e")).parse(input)
 }
@@ -85,7 +85,7 @@ pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_
 /// pairs). It parses out a bencode dictionary, bencode places no restriction on the homogeneity of
 /// dictionary pairs.
 pub fn parse_bencode_dict(input: &[u8]) -> IResult<&[u8], BTreeMap<&[u8], BencodeItemView<'_>>> {
-    let key_value = many1(pair(parse_bencode_string, bencode_value));
+    let key_value = many0(pair(parse_bencode_string, bencode_value));
 
     let (remaining, key_value_pairs) = delimited(tag("d"), key_value, tag("e")).parse(input)?;
 
@@ -377,5 +377,30 @@ mod tests {
         let mut expected = BTreeMap::new();
         expected.insert(b"foo".to_vec(), BencodeItem::Integer(42));
         assert_eq!(BencodeItem::Dictionary(expected), owned);
+    }
+
+    #[test]
+    fn empty_list_is_valid() {
+        let (remaining, parsed) = parse_bencode_list(b"le").unwrap();
+        assert!(remaining.is_empty());
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn empty_dict_is_valid() {
+        let (remaining, parsed) = parse_bencode_dict(b"de").unwrap();
+        assert!(remaining.is_empty());
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn nested_empty_containers_are_valid() {
+        let (remaining, parsed) = parse_bencode_dict(b"d1:ale1:bdee").unwrap();
+        assert!(remaining.is_empty());
+
+        let mut expected = BTreeMap::new();
+        expected.insert(&b"a"[..], BencodeItemView::List(vec![]));
+        expected.insert(&b"b"[..], BencodeItemView::Dictionary(BTreeMap::new()));
+        assert_eq!(expected, parsed);
     }
 }
