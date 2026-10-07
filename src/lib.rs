@@ -23,9 +23,9 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, take, take_while, take_while1},
     character::complete::{char, digit0, i64, u64},
+    combinator::{complete, map, recognize},
     multi::many1,
-    combinator::{recognize, complete, map},
-    sequence::{terminated, delimited, pair, preceded},
+    sequence::{delimited, pair, preceded, terminated},
     Err, IResult, ParseTo, Parser,
 };
 use std::collections::BTreeMap;
@@ -33,7 +33,6 @@ use std::collections::BTreeMap;
 fn is_non_zero_num(c: u8) -> bool {
     [b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9'].contains(&c)
 }
-
 
 /// Parse out a bencode integer, conforming to bencode specification, leading 0s and negative 0 are
 /// rejected. Since the bencode specification places no limit on the range of the integers, the
@@ -82,7 +81,6 @@ pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_
     delimited(tag("l"), list_elems, tag("e")).parse(input)
 }
 
-
 /// Main entry for the parser (for all practical purposes, a blob of bencode is consist of key value
 /// pairs). It parses out a bencode dictionary, bencode places no restriction on the homogeneity of
 /// dictionary pairs.
@@ -128,7 +126,7 @@ fn bencode_value(input: &[u8]) -> IResult<&[u8], BencodeItemView<'_>> {
         BencodeItemView::ByteString(byte_slice)
     });
     let to_list = map(parse_bencode_list, BencodeItemView::List);
-    let to_dict = map(parse_bencode_dict,  BencodeItemView::Dictionary);
+    let to_dict = map(parse_bencode_dict, BencodeItemView::Dictionary);
 
     alt((to_int, to_byte_str, to_list, to_dict)).parse(input)
 }
