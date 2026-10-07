@@ -23,7 +23,7 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, take, take_while, take_while1},
     character::complete::{char, digit0, i64, u64},
-    combinator::{complete, map, recognize},
+    combinator::{complete, map, map_res, recognize},
     multi::many0,
     sequence::{delimited, pair, preceded, terminated},
     Err, IResult, ParseTo, Parser,
@@ -77,6 +77,7 @@ pub fn parse_bencode_string(input: &[u8]) -> IResult<&[u8], &[u8]> {
 /// Although the functions are exposed directly, it's unsuitable to be used directly in most cases,
 /// it's provided for quick and dirty convenience only.
 pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_>>> {
+    let _nested = Nesting::enter(input)?;
     let list_elems = many0(bencode_value);
 
     delimited(tag("l"), list_elems, tag("e")).parse(input)
@@ -86,6 +87,7 @@ pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_
 /// pairs). It parses out a bencode dictionary, bencode places no restriction on the homogeneity of
 /// dictionary pairs.
 pub fn parse_bencode_dict(input: &[u8]) -> IResult<&[u8], BTreeMap<&[u8], BencodeItemView<'_>>> {
+    let _nested = Nesting::enter(input)?;
     let key_value = many0(pair(parse_bencode_string, bencode_value));
 
     let (remaining, key_value_pairs) = delimited(tag("d"), key_value, tag("e")).parse(input)?;
@@ -118,10 +120,45 @@ pub fn parse_bencode_dict(input: &[u8]) -> IResult<&[u8], BTreeMap<&[u8], Bencod
     // }
 }
 
+/// How deep lists and dicts may nest. Parsing recurses per level, so without a cap a few
+/// hundred kilobytes of `l`s would overflow the stack, which aborts the process.
+const MAX_NESTING: usize = 128;
+
+thread_local! {
+    static NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of list or dict nesting, given back when dropped.
+struct Nesting;
+
+impl Nesting {
+    fn enter(input: &[u8]) -> Result<Nesting, Err<nom::error::Error<&[u8]>>> {
+        let depth = NESTING.with(|n| n.get());
+        if depth >= MAX_NESTING {
+            return Err(Err::Failure(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::TooLarge,
+            )));
+        }
+        NESTING.with(|n| n.set(depth + 1));
+        Ok(Nesting)
+    }
+}
+
+impl Drop for Nesting {
+    fn drop(&mut self) {
+        NESTING.with(|n| n.set(n.get() - 1));
+    }
+}
+
 /// Top level combinator for choosing an appreciate strategy for parsing out a bencode item
 fn bencode_value(input: &[u8]) -> IResult<&[u8], BencodeItemView<'_>> {
-    let to_int = map(parse_bencode_num, |int_pattern| {
-        BencodeItemView::Integer(int_pattern.parse_to().unwrap())
+    // an integer past i64 is an error, not a panic: the input is often a remote peer's
+    let to_int = map_res(parse_bencode_num, |int_pattern| {
+        int_pattern
+            .parse_to()
+            .map(BencodeItemView::Integer)
+            .ok_or(nom::error::ErrorKind::TooLarge)
     });
     let to_byte_str = map(parse_bencode_string, |byte_slice| {
         BencodeItemView::ByteString(byte_slice)
@@ -254,6 +291,21 @@ impl fmt::Debug for BencodeItem {
 
 #[cfg(test)]
 mod tests {
+    /// Input from the network must never panic or abort the parser.
+    #[test]
+    fn hostile_input_is_an_error() {
+        assert!(super::parse_bencode_dict(b"d1:ai99999999999999999999ee").is_err());
+        assert!(super::parse_bencode_list(b"li-99999999999999999999ee").is_err());
+        let deep = [vec![b'l'; 200_000], vec![b'e'; 200_000]].concat();
+        assert!(super::parse_bencode_list(&deep).is_err());
+        let ok = [vec![b'l'; 100], vec![b'e'; 100]].concat();
+        assert!(
+            super::parse_bencode_list(&ok).is_ok(),
+            "ordinary nesting is fine"
+        );
+        assert!(super::parse_bencode_dict(b"d1:ai9223372036854775807ee").is_ok());
+    }
+
     use super::*;
 
     #[test]
