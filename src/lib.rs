@@ -12,162 +12,254 @@
 //! 3. lists
 //! 4. dictionaries
 //!
-//! Unlike JSON, bencode doesn't say how to encode stuff in general, but in practice, you should
-//! just//! parse a bencode blob as a dictionary (just like JSON). Although, the individual parsing
-//! functions are provided.
+//! Use [`decode`] for a whole blob, such as a `.torrent` file. The `parse_bencode_*` functions are
+//! nom parsers for when bencode is one piece of a larger format.
+//!
+//! Errors are [`DecodeError`]s that name the offending byte, the dict keys and list indices
+//! leading to it, and what was expected there. `{:#}` also shows the input around it:
+//!
+//! ```
+//! let err = juicy_bencode::decode(b"d4:infod6:lengthi03eee").unwrap_err();
+//! assert_eq!(
+//!     format!("{err:#}"),
+//!     "integer has a leading zero at byte 17 in `info.length`\n\
+//!      \n    d4:infod6:lengthi03eee\
+//!      \n                     ^"
+//! );
+//! ```
+//!
+//! Decoding is strict: dict keys must be sorted and unique, integers have no leading zeros or
+//! negative zero, and lists and dicts nest at most [`MAX_NESTING`] levels.
 //!
 //! For more information about bencode, you're encouraged to read the specification. It's less than
 //! 200 words long!
 
-use nom::{
-    branch::alt,
-    bytes::complete::{tag, take, take_while, take_while1},
-    character::complete::{char, digit0, i64, u64},
-    combinator::{complete, map, map_res, recognize},
-    multi::many0,
-    sequence::{delimited, pair, preceded, terminated},
-    Err, IResult, ParseTo, Parser,
-};
+mod error;
+
+pub use error::{DecodeError, ErrorKind, Expected, PathSegment};
+
+use error::Fail;
+use nom::{Err, IResult};
 use std::collections::BTreeMap;
 use std::fmt;
 
-fn is_non_zero_num(c: u8) -> bool {
-    [b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9'].contains(&c)
+/// How deep lists and dicts may nest. Parsing recurses per level, so without a cap a few
+/// hundred kilobytes of `l`s would overflow the stack, which aborts the process.
+pub const MAX_NESTING: usize = 128;
+
+type Step<'a, T> = Result<(&'a [u8], T), Fail>;
+
+/// Decode one complete bencode value. Unlike the `parse_bencode_*` functions, the whole input
+/// must be that value: bytes after it are an [`ErrorKind::TrailingBytes`] error.
+///
+/// ```
+/// use juicy_bencode::{decode, BencodeItemView, ErrorKind};
+///
+/// assert_eq!(decode(b"i42e").unwrap(), BencodeItemView::Integer(42));
+///
+/// let err = decode(b"d4:infod6:lengthi03eee").unwrap_err();
+/// assert_eq!(err.kind(), &ErrorKind::LeadingZero);
+/// assert_eq!(err.offset(), 17);
+/// assert_eq!(err.to_string(), "integer has a leading zero at byte 17 in `info.length`");
+/// ```
+pub fn decode(input: &[u8]) -> Result<BencodeItemView<'_>, DecodeError> {
+    let (rest, item) = value(input, 0).map_err(|fail| fail.resolve(input))?;
+    if !rest.is_empty() {
+        let count = rest.len();
+        return Err(Fail::new(ErrorKind::TrailingBytes { count }, rest)
+            .span(count)
+            .resolve(input));
+    }
+    Ok(item)
+}
+
+/// Parse one bencode value of any kind from the front of `input`, returning it with the bytes
+/// after it.
+pub fn parse_bencode_value(input: &[u8]) -> IResult<&[u8], BencodeItemView<'_>, DecodeError> {
+    nom_result(input, value(input, 0))
 }
 
 /// Parse out a bencode integer, conforming to bencode specification, leading 0s and negative 0 are
 /// rejected. Since the bencode specification places no limit on the range of the integers, the
-/// function will only give out string slices and leave the conversion choice to the user.`
-///
-/// # Note
-/// Although the functions are exposed directly, it's unsuitable to be used directly in most cases,
-/// it's provided for quick and dirty convenience only.
-pub fn parse_bencode_num(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    let zero = complete(tag("0"));
-    let minus_sign = tag("-");
-
-    // positive case, any digits without leading zeros
-    // the function can't be clone for some reason, welp
-    let positive1 = recognize(pair(take_while1(is_non_zero_num), digit0));
-    let positive2 = recognize(pair(take_while1(is_non_zero_num), digit0));
-
-    // negative case
-    let negative = recognize(pair(minus_sign, positive1));
-
-    delimited(tag("i"), alt((positive2, negative, zero)), tag("e")).parse(input)
+/// function gives out the digits (with any `-`) and leaves the conversion choice to the user.
+pub fn parse_bencode_num(input: &[u8]) -> IResult<&[u8], &[u8], DecodeError> {
+    nom_result(input, integer(input))
 }
 
 /// Parse out a bencode string, note that bencode strings are not equivalent to Rust strings since
 /// bencode places no limit what encoding it uses, hence it's more appreciate to call them byte
 /// strings
-///
-/// # Note
-/// Although the functions are exposed directly, it's unsuitable to be used directly in most cases,
-/// it's provided for quick and dirty convenience only.
-pub fn parse_bencode_string(input: &[u8]) -> IResult<&[u8], &[u8]> {
-    let (str, length) = u64(input)?;
-
-    preceded(tag(":"), take(length)).parse(str)
+pub fn parse_bencode_string(input: &[u8]) -> IResult<&[u8], &[u8], DecodeError> {
+    nom_result(input, byte_string(input))
 }
 
 /// Parse out bencode list, technically, bencode places not restriction on if the list items are
 /// homogeneous, meaning a list could contain both integers and strings.
-///
-/// # Note
-/// Although the functions are exposed directly, it's unsuitable to be used directly in most cases,
-/// it's provided for quick and dirty convenience only.
-pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_>>> {
-    let (rest, _) = tag("l").parse(input)?;
-    let _nested = Nesting::enter(input)?;
-
-    terminated(many0(bencode_value), tag("e")).parse(rest)
+pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_>>, DecodeError> {
+    nom_result(input, list(input, 0))
 }
 
-/// Main entry for the parser (for all practical purposes, a blob of bencode is consist of key value
-/// pairs). It parses out a bencode dictionary, bencode places no restriction on the homogeneity of
-/// dictionary pairs.
-pub fn parse_bencode_dict(input: &[u8]) -> IResult<&[u8], BTreeMap<&[u8], BencodeItemView<'_>>> {
-    let (rest, _) = tag("d").parse(input)?;
-    let _nested = Nesting::enter(input)?;
-    let key_value = many0(pair(parse_bencode_string, bencode_value));
-
-    let (remaining, key_value_pairs) = terminated(key_value, tag("e")).parse(rest)?;
-
-    let dict = key_value_pairs
-        .into_iter()
-        .fold(BTreeMap::new(), |mut acc, x| {
-            acc.insert(x.0, x.1);
-            acc
-        });
-
-    Ok((remaining, dict))
-
-    // TODO: bencode requires the keys of the dictionary to be in lexicographical order, maybe this
-    // isn't the best place to handle this
-    //
-    // // somehow the Vec::is_sorted requires nightly as of 1.61, this is so ghetto
-    //
-    // let mut sorted = key_value_pairs.clone();
-    // sorted.sort_unstable_by_key(|elem| elem.0);
-    // let sorted_keys = sorted.iter().map(|x| x.0);
-    //
-    //
-    // if !key_value_pairs
-    //     .iter()
-    //     .map(|x| x.0)
-    //     .zip(sorted_keys)
-    //     .all(|pair| pair.0 == pair.1) {
-    //     return Err::Failure(BencodeSchemaError::new("Nothing is actually broken about your dict, but the bencode specification states all keys must appear in lexicographical order".into_string(), BencodeSchemaErrorKinds::DictNotInLexicographicalOrder));
-    // }
+/// Parse out a bencode dictionary. Keys must be in ascending byte order with no duplicates, as the
+/// specification requires.
+pub fn parse_bencode_dict(
+    input: &[u8],
+) -> IResult<&[u8], BTreeMap<&[u8], BencodeItemView<'_>>, DecodeError> {
+    nom_result(input, dict(input, 0))
 }
 
-/// How deep lists and dicts may nest. Parsing recurses per level, so without a cap a few
-/// hundred kilobytes of `l`s would overflow the stack, which aborts the process.
-const MAX_NESTING: usize = 128;
-
-thread_local! {
-    static NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// One level of list or dict nesting, given back when dropped.
-struct Nesting;
-
-impl Nesting {
-    fn enter(input: &[u8]) -> Result<Nesting, Err<nom::error::Error<&[u8]>>> {
-        let depth = NESTING.with(|n| n.get());
-        if depth >= MAX_NESTING {
-            return Err(Err::Failure(nom::error::Error::new(
-                input,
-                nom::error::ErrorKind::TooLarge,
-            )));
+/// A parser that fails on the very first byte gives nom's `Err::Error`, so `alt` can try
+/// something else; once it has committed to a value it gives `Err::Failure`.
+fn nom_result<'a, T>(input: &'a [u8], step: Step<'a, T>) -> IResult<&'a [u8], T, DecodeError> {
+    step.map_err(|fail| {
+        let soft = fail.soft;
+        let error = fail.resolve(input);
+        if soft {
+            Err::Error(error)
+        } else {
+            Err::Failure(error)
         }
-        NESTING.with(|n| n.set(depth + 1));
-        Ok(Nesting)
+    })
+}
+
+fn value(input: &[u8], depth: usize) -> Step<'_, BencodeItemView<'_>> {
+    match input.first() {
+        Some(b'i') => {
+            let (rest, digits) = integer(input)?;
+            let int = std::str::from_utf8(digits)
+                .expect("integer() only accepts ASCII")
+                .parse()
+                .map_err(|_| {
+                    Fail::new(ErrorKind::IntegerOverflow, &input[1..]).span(digits.len())
+                })?;
+            Ok((rest, BencodeItemView::Integer(int)))
+        }
+        Some(b'0'..=b'9') => {
+            byte_string(input).map(|(rest, s)| (rest, BencodeItemView::ByteString(s)))
+        }
+        Some(b'l') => list(input, depth).map(|(rest, l)| (rest, BencodeItemView::List(l))),
+        Some(b'd') => dict(input, depth).map(|(rest, d)| (rest, BencodeItemView::Dictionary(d))),
+        _ => Err(Fail::unexpected(input, Expected::Value).soft()),
     }
 }
 
-impl Drop for Nesting {
-    fn drop(&mut self) {
-        NESTING.with(|n| n.set(n.get() - 1));
+fn integer(input: &[u8]) -> Step<'_, &[u8]> {
+    let Some(rest) = input.strip_prefix(b"i") else {
+        return Err(Fail::unexpected(input, Expected::Integer).soft());
+    };
+    let negative = rest.first() == Some(&b'-');
+    let digits = if negative { &rest[1..] } else { rest };
+    let n = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return Err(match digits.first() {
+            Some(b'e') if !negative => Fail::new(ErrorKind::EmptyInteger, input).span(2),
+            _ if negative => Fail::unexpected(digits, Expected::Digit),
+            _ => Fail::unexpected(digits, Expected::DigitOrMinus),
+        });
+    }
+    if digits[0] == b'0' && n > 1 {
+        return Err(Fail::new(ErrorKind::LeadingZero, digits));
+    }
+    if digits[0] == b'0' && negative {
+        return Err(Fail::new(ErrorKind::NegativeZero, rest).span(2));
+    }
+    let after = &digits[n..];
+    if after.first() != Some(&b'e') {
+        return Err(Fail::unexpected(after, Expected::DigitOrEnd));
+    }
+    Ok((&after[1..], &rest[..negative as usize + n]))
+}
+
+fn byte_string(input: &[u8]) -> Step<'_, &[u8]> {
+    let n = input.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return Err(Fail::unexpected(input, Expected::ByteString).soft());
+    }
+    let len: usize = std::str::from_utf8(&input[..n])
+        .expect("ASCII digits")
+        .parse()
+        .map_err(|_| Fail::new(ErrorKind::StringLengthOverflow, input).span(n))?;
+    let after = &input[n..];
+    if after.first() != Some(&b':') {
+        return Err(Fail::unexpected(after, Expected::DigitOrColon));
+    }
+    let body = &after[1..];
+    if body.len() < len {
+        let kind = ErrorKind::StringTooLong {
+            declared: len,
+            available: body.len(),
+        };
+        return Err(Fail::new(kind, input).span(n));
+    }
+    Ok((&body[len..], &body[..len]))
+}
+
+fn enter(input: &[u8], depth: usize) -> Result<usize, Fail> {
+    if depth >= MAX_NESTING {
+        return Err(Fail::new(
+            ErrorKind::NestingTooDeep { limit: MAX_NESTING },
+            input,
+        ));
+    }
+    Ok(depth + 1)
+}
+
+fn starts_value(byte: u8) -> bool {
+    matches!(byte, b'i' | b'l' | b'd' | b'0'..=b'9')
+}
+
+fn list(input: &[u8], depth: usize) -> Step<'_, Vec<BencodeItemView<'_>>> {
+    let Some(mut rest) = input.strip_prefix(b"l") else {
+        return Err(Fail::unexpected(input, Expected::List).soft());
+    };
+    let depth = enter(input, depth)?;
+    let mut items = Vec::new();
+    loop {
+        match rest.first() {
+            Some(b'e') => return Ok((&rest[1..], items)),
+            Some(&b) if starts_value(b) => {}
+            _ => return Err(Fail::unexpected(rest, Expected::ListItemOrEnd)),
+        }
+        let (after, item) =
+            value(rest, depth).map_err(|fail| fail.within(PathSegment::Index(items.len())))?;
+        items.push(item);
+        rest = after;
     }
 }
 
-/// Top level combinator for choosing an appreciate strategy for parsing out a bencode item
-fn bencode_value(input: &[u8]) -> IResult<&[u8], BencodeItemView<'_>> {
-    // an integer past i64 is an error, not a panic: the input is often a remote peer's
-    let to_int = map_res(parse_bencode_num, |int_pattern| {
-        int_pattern
-            .parse_to()
-            .map(BencodeItemView::Integer)
-            .ok_or(nom::error::ErrorKind::TooLarge)
-    });
-    let to_byte_str = map(parse_bencode_string, |byte_slice| {
-        BencodeItemView::ByteString(byte_slice)
-    });
-    let to_list = map(parse_bencode_list, BencodeItemView::List);
-    let to_dict = map(parse_bencode_dict, BencodeItemView::Dictionary);
-
-    alt((to_int, to_byte_str, to_list, to_dict)).parse(input)
+fn dict(input: &[u8], depth: usize) -> Step<'_, BTreeMap<&[u8], BencodeItemView<'_>>> {
+    let Some(mut rest) = input.strip_prefix(b"d") else {
+        return Err(Fail::unexpected(input, Expected::Dict).soft());
+    };
+    let depth = enter(input, depth)?;
+    let mut map = BTreeMap::new();
+    let mut previous: Option<&[u8]> = None;
+    loop {
+        match rest.first() {
+            Some(b'e') => return Ok((&rest[1..], map)),
+            Some(b'0'..=b'9') => {}
+            _ => return Err(Fail::unexpected(rest, Expected::KeyOrEnd)),
+        }
+        let (after_key, key) = byte_string(rest)?;
+        if let Some(previous) = previous {
+            let span = rest.len() - after_key.len();
+            if key == previous {
+                let kind = ErrorKind::DuplicateKey { key: key.to_vec() };
+                return Err(Fail::new(kind, rest).span(span));
+            }
+            if key < previous {
+                let kind = ErrorKind::UnsortedKey {
+                    key: key.to_vec(),
+                    previous: previous.to_vec(),
+                };
+                return Err(Fail::new(kind, rest).span(span));
+            }
+        }
+        let (after_value, item) =
+            value(after_key, depth).map_err(|fail| fail.within(PathSegment::Key(key.to_vec())))?;
+        map.insert(key, item);
+        previous = Some(key);
+        rest = after_value;
+    }
 }
 
 /// Representation of bencode blobs as a tree. The lifetime is tied to the text in memory, achieving
@@ -237,7 +329,7 @@ impl<'a> From<BencodeItemView<'a>> for BencodeItem {
 }
 
 // Formats a byte slice as b"..." using Rust escape sequences for non-printable/non-ASCII bytes.
-struct BytesDebug<'a>(&'a [u8]);
+pub(crate) struct BytesDebug<'a>(&'a [u8]);
 
 impl fmt::Debug for BytesDebug<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -553,5 +645,285 @@ mod tests {
         expected.insert(&b"a"[..], BencodeItemView::List(vec![]));
         expected.insert(&b"b"[..], BencodeItemView::Dictionary(BTreeMap::new()));
         assert_eq!(expected, parsed);
+    }
+
+    fn key(k: &[u8]) -> PathSegment {
+        PathSegment::Key(k.to_vec())
+    }
+
+    #[track_caller]
+    fn fails(input: &[u8], kind: ErrorKind, offset: usize, path: &[PathSegment]) {
+        let err = decode(input).unwrap_err();
+        assert_eq!(err.kind(), &kind, "kind for {:?}", BytesDebug(input));
+        assert_eq!(err.offset(), offset, "offset for {:?}", BytesDebug(input));
+        assert_eq!(err.path(), path, "path for {:?}", BytesDebug(input));
+    }
+
+    #[test]
+    fn every_error_names_the_offending_byte_and_its_path() {
+        use ErrorKind::*;
+        use Expected::*;
+
+        fails(b"", UnexpectedEof { expected: Value }, 0, &[]);
+        fails(
+            b"x",
+            UnexpectedByte {
+                found: b'x',
+                expected: Value,
+            },
+            0,
+            &[],
+        );
+        fails(b"ie", EmptyInteger, 0, &[]);
+        fails(
+            b"i-e",
+            UnexpectedByte {
+                found: b'e',
+                expected: Digit,
+            },
+            2,
+            &[],
+        );
+        fails(
+            b"ix",
+            UnexpectedByte {
+                found: b'x',
+                expected: DigitOrMinus,
+            },
+            1,
+            &[],
+        );
+        fails(
+            b"i12",
+            UnexpectedEof {
+                expected: DigitOrEnd,
+            },
+            3,
+            &[],
+        );
+        fails(b"i03e", LeadingZero, 1, &[]);
+        fails(b"i-03e", LeadingZero, 2, &[]);
+        fails(b"i-0e", NegativeZero, 1, &[]);
+        fails(b"i9223372036854775808e", IntegerOverflow, 1, &[]);
+        fails(
+            b"3x",
+            UnexpectedByte {
+                found: b'x',
+                expected: DigitOrColon,
+            },
+            1,
+            &[],
+        );
+        fails(b"99999999999999999999999:x", StringLengthOverflow, 0, &[]);
+        fails(
+            b"5:abc",
+            StringTooLong {
+                declared: 5,
+                available: 3,
+            },
+            0,
+            &[],
+        );
+        fails(
+            b"li1ei2e",
+            UnexpectedEof {
+                expected: ListItemOrEnd,
+            },
+            7,
+            &[],
+        );
+        fails(
+            b"li1ex",
+            UnexpectedByte {
+                found: b'x',
+                expected: ListItemOrEnd,
+            },
+            4,
+            &[],
+        );
+        fails(
+            b"di1e1:ae",
+            UnexpectedByte {
+                found: b'i',
+                expected: KeyOrEnd,
+            },
+            1,
+            &[],
+        );
+        fails(b"d1:a", UnexpectedEof { expected: Value }, 4, &[key(b"a")]);
+        fails(
+            b"d1:ae",
+            UnexpectedByte {
+                found: b'e',
+                expected: Value,
+            },
+            4,
+            &[key(b"a")],
+        );
+        fails(
+            b"d1:b1:x1:a1:ye",
+            UnsortedKey {
+                key: b"a".to_vec(),
+                previous: b"b".to_vec(),
+            },
+            7,
+            &[],
+        );
+        fails(
+            b"d1:a1:x1:a1:ye",
+            DuplicateKey { key: b"a".to_vec() },
+            7,
+            &[],
+        );
+        fails(b"i1ei2e", TrailingBytes { count: 3 }, 3, &[]);
+        fails(
+            b"d4:infod6:lengthi03eee",
+            LeadingZero,
+            17,
+            &[key(b"info"), key(b"length")],
+        );
+        fails(
+            b"d13:announce-listll3:abcel3:defi-eeee",
+            UnexpectedByte {
+                found: b'e',
+                expected: Digit,
+            },
+            33,
+            &[
+                key(b"announce-list"),
+                PathSegment::Index(1),
+                PathSegment::Index(1),
+            ],
+        );
+
+        let deep = [vec![b'l'; MAX_NESTING + 1], vec![b'e'; MAX_NESTING + 1]].concat();
+        let path = vec![PathSegment::Index(0); MAX_NESTING];
+        fails(
+            &deep,
+            NestingTooDeep { limit: MAX_NESTING },
+            MAX_NESTING,
+            &path,
+        );
+    }
+
+    #[test]
+    fn display_is_one_line_and_alternate_shows_a_caret() {
+        let err = decode(b"d4:infod12:piece lengthi03eee").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"integer has a leading zero at byte 24 in `info."piece length"`"#
+        );
+        assert_eq!(
+            format!("{err:#}"),
+            concat!(
+                "integer has a leading zero at byte 24 in `info.\"piece length\"`\n",
+                "\n",
+                "    d4:infod12:piece lengthi03eee\n",
+                "                            ^",
+            )
+        );
+    }
+
+    #[test]
+    fn caret_lines_up_under_escaped_bytes_and_long_input_is_cut() {
+        let err = decode(b"d3:k\xff\x01i03ee").unwrap_err();
+        assert_eq!(
+            format!("{err:#}").lines().skip(2).collect::<Vec<_>>(),
+            [r"    d3:k\xff\x01i03ee", r"                 ^"]
+        );
+
+        let long = [
+            b"l".to_vec(),
+            b"i1e".repeat(20),
+            b"i03e".to_vec(),
+            b"i1e".repeat(20),
+            b"e".to_vec(),
+        ]
+        .concat();
+        let report = format!("{:#}", decode(&long).unwrap_err());
+        let lines: Vec<_> = report.lines().skip(2).collect();
+        assert!(
+            lines[0].starts_with("    …") && lines[0].ends_with('…'),
+            "{report}"
+        );
+        let caret = lines[1].find('^').unwrap();
+        assert_eq!(lines[0].chars().nth(caret), Some('0'), "{report}");
+    }
+
+    #[test]
+    fn long_paths_show_both_ends() {
+        let dicts = |n| [b"d1:a".repeat(n), b"i03e".to_vec(), vec![b'e'; n]].concat();
+        let msg = |n| decode(&dicts(n)).unwrap_err().to_string();
+        assert!(msg(7).ends_with("in `a.a.a.a.a.a.a`"), "{}", msg(7));
+        assert!(msg(8).ends_with("in `a.a.a…(2 more)…a.a.a`"), "{}", msg(8));
+
+        let deep = [vec![b'l'; MAX_NESTING + 1], vec![b'e'; MAX_NESTING + 1]].concat();
+        let err = decode(&deep).unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("in `[0][0][0]…(122 more)…[0][0][0]`"),
+            "{err}"
+        );
+        assert_eq!(err.path().len(), MAX_NESTING);
+    }
+
+    #[test]
+    fn debug_shows_bytes_and_path_as_text() {
+        let err = decode(b"d4:infod1:b1:x1:a1:yee").unwrap_err();
+        assert_eq!(
+            format!("{err:?}"),
+            r#"DecodeError { kind: UnsortedKey { key: b"a", previous: b"b" }, offset: 14, path: "info" }"#
+        );
+    }
+
+    #[test]
+    fn decode_error_is_a_std_error() {
+        let err: Box<dyn std::error::Error + Send + Sync + 'static> =
+            Box::new(decode(b"x").unwrap_err());
+        assert!(err.to_string().starts_with("expected a value"));
+    }
+
+    /// The nom-style parsers give `Err::Error` when the input doesn't start their kind of value,
+    /// so `alt` can move on, and `Err::Failure` once they've committed, so the real problem isn't
+    /// buried under alternatives that never applied.
+    #[test]
+    fn nom_parsers_backtrack_only_before_committing() {
+        use nom::{branch::alt, combinator::map, Parser};
+
+        let mut dict_or_list = alt((
+            map(parse_bencode_dict, BencodeItemView::Dictionary),
+            map(parse_bencode_list, BencodeItemView::List),
+        ));
+        assert!(dict_or_list.parse(b"li1ee").is_ok());
+
+        match dict_or_list.parse(b"d1:ai03ee") {
+            Err(Err::Failure(e)) => assert_eq!(e.kind(), &ErrorKind::LeadingZero),
+            other => panic!("expected a committed failure, got {other:?}"),
+        }
+        match parse_bencode_list(b"d1:ai1ee") {
+            Err(Err::Error(e)) => assert_eq!(
+                e.kind(),
+                &ErrorKind::UnexpectedByte {
+                    found: b'd',
+                    expected: Expected::List
+                }
+            ),
+            other => panic!("expected a recoverable error, got {other:?}"),
+        }
+        match parse_bencode_value(b"") {
+            Err(Err::Error(e)) => assert_eq!(e.offset(), 0),
+            other => panic!("expected a recoverable error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nom_parsers_leave_trailing_bytes_and_offsets_count_from_their_input() {
+        let (rest, _) = parse_bencode_value(b"i1ei2e").unwrap();
+        assert_eq!(rest, b"i2e");
+
+        let Err(Err::Failure(e)) = parse_bencode_list(&b"i1eli03ee"[3..]) else {
+            panic!()
+        };
+        assert_eq!((e.offset(), e.path()), (2, &[PathSegment::Index(0)][..]));
     }
 }

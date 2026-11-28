@@ -4,7 +4,7 @@
 A little parser for [bencode](https://www.bittorrent.org/beps/bep_0003.html#bencoding) using the Nom library. **Nom eats input 
 byte by byte, and bencode is such juicy input!**
 
-The crate provides both more individual parses for parsing out individual bencode items or just a blob.
+The crate provides `decode` for a whole blob, plus nom parsers for individual bencode items.
 
 # TL; DR
 You have a bencoded blob containing the torrent information for totally legal files, 
@@ -17,12 +17,24 @@ You have a bencoded blob containing the torrent information for totally legal fi
 //     Dictionary(BTreeMap<&'a [u8], BencodeItemView<'a>>),
 // }
 
-use juicy_bencode::parse_bencode_dict;
-fn main () -> Result<(), Box<dyn Error>>{
+use juicy_bencode::{decode, BencodeItemView};
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the library uses byte slices
-    let text: &[u8] = input();
+    let text: &[u8] = &std::fs::read("totally-legal.torrent")?;
     // now you can do totally legal things with the info!
-    let parsed_tree: BencodeItemView = parse_bencode_dict(text)?;
+    let parsed_tree: BencodeItemView = decode(text)?;
+    Ok(())
 }
-
 ```
+
+# Errors that tell you what went wrong
+A `DecodeError` names the byte, the dict keys and list indices leading to it, and what was expected. `{}` prints one line, and `{:#}` also shows where:
+
+```text
+integer has a leading zero at byte 17 in `info.length`
+
+    d4:infod6:lengthi03eee
+                     ^
+```
+
+Match on `err.kind()`, which returns an `ErrorKind` such as `LeadingZero`, `UnsortedKey { key, previous }` or `UnexpectedEof { expected }`, to handle specific errors in code. Use `err.offset()` and `err.path()` to find where.
