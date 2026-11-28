@@ -1,9 +1,10 @@
 ---
 name: run-juicy-bencode
-description: Build, test, and drive the juicy_bencode Rust library (nom-based bencode parser). Use when asked to run, build, test, try, smoke-test, or poke juicy_bencode — decode a bencode string or .torrent file, check how a parser change behaves on real input, or confirm hostile input errors instead of panicking.
+description: Build, test, and drive the juicy_bencode Rust library (nom-based bencode parser) and its bencat pretty-printer CLI. Use when asked to run, build, test, try, smoke-test, or poke juicy_bencode or bencat — decode or pretty-print a bencode string or .torrent file, check how a parser or output change behaves on real input, or confirm hostile input errors instead of panicking.
 ---
 
-juicy_bencode is a library crate with no binary. Drive it through
+juicy_bencode is a library crate plus one binary, `bencat` (`src/bin/bencat.rs`),
+a `jq .`-style pretty-printer. Drive the library through
 `.claude/skills/run-juicy-bencode/bdecode`, a wrapper around a small binary
 crate (`driver/`) that path-depends on the working tree. It feeds bytes to
 the public parsers and prints the `Debug` tree. Every edit to `src/lib.rs` is
@@ -25,7 +26,8 @@ cargo test
 ```
 
 The suite has 38 unit tests in `src/lib.rs` and 2 doc-tests (`decode` and
-the crate docs). There are no integration tests.
+the crate docs). `tests/bencat.rs` runs the built `bencat` binary (7 tests)
+and pins its exact output.
 `every_error_names_the_offending_byte_and_its_path` lists every `ErrorKind`
 with its exact offset and path. Add a row there when you add a kind or change
 where one points.
@@ -84,6 +86,41 @@ EOF
 
 If you add a new public function, add a `--as` arm for it in
 `driver/src/main.rs`.
+
+## Run: `bencat`
+
+```bash
+cargo run -q --bin bencat -- /tmp/sample.torrent        # or pipe: printf 'li1ee' | cargo run -q --bin bencat
+cargo run -q --bin bencat -- -C /tmp/sample.torrent | cat -v   # see the ANSI color codes
+cargo run -q --bin bencat -- --full /tmp/sample.torrent        # binary strings in full, not cut to 32 bytes
+```
+
+It takes any number of files, with `-` meaning stdin. If one file is
+missing or invalid it reports it on stderr, carries on with the rest, and
+exits 1. Unknown options exit 2.
+
+- **Colour is decided separately for stdout (the value) and stderr (error
+  reports)**, each by whether that stream is a terminal. Tests and `| cat -v`
+  need `-C`, which forces both. An explicit `-C` overrides `NO_COLOR`, and
+  `-M` overrides `-C`. To check the per-stream decision, give the command a
+  real tty with `script`:
+  `script -q /dev/null sh -c './target/debug/bencat /tmp/bad.torrent > /dev/null' | cat -v`
+  should show `^[[1;31m` on the error.
+- **Error colouring re-paints the library's `{:#}` report** (`write_error` in
+  `src/bin/bencat.rs`). The first `kind().to_string().len()` bytes of the
+  first line are the problem, and the last line holds the carets. If you change
+  that layout in `src/error.rs`, update `write_error` too. The exact-output
+  tests in both places will fail if you forget.
+- **Text or hex is decided by UTF-8 validity plus "no control characters
+  besides tab, CR, LF".** A short binary string can happen to be valid UTF-8
+  (`\xde\xad` is U+07AD) and then prints as text. 20-byte hashes in practice
+  print as hex.
+- **`bencat` is strict because `decode` is.** A torrent with unsorted keys
+  is refused with the caret report, not printed. When writing test input by
+  hand, sort the dict keys and count the string lengths. Both bit me while
+  writing `tests/bencat.rs`.
+- **`bencat big | head` must stay quiet.** A closed pipe exits 0 with no
+  message. Check with a file bigger than the 8 KiB output buffer.
 
 ## Gotchas
 

@@ -38,3 +38,25 @@ integer has a leading zero at byte 17 in `info.length`
 ```
 
 Match on `err.kind()`, which returns an `ErrorKind` such as `LeadingZero`, `UnsortedKey { key, previous }` or `UnexpectedEof { expected }`, to handle specific errors in code. Use `err.offset()` and `err.path()` to find where.
+
+# `bencat`: pretty-print bencode from the shell
+The crate ships a small `jq .`-style printer:
+
+```sh
+cargo install juicy_bencode
+bencat some.torrent           # or: curl … | bencat
+```
+
+```text
+{
+  "announce": "http://tracker.example/announce",
+  "info": {
+    "length": 12,
+    "name": "hello.txt",
+    "piece length": 16384,
+    "pieces": <20 bytes 2259 6363 b3de 40b0 6f98 1fb8 5d82 312e 8c0e d511>
+  }
+}
+```
+
+Byte strings that are UTF-8 text print as JSON strings. Anything else prints as hex, cut to 32 bytes unless you pass `--full`. Output is colored like jq when stdout is a terminal. Invalid input prints the caret report above to stderr and exits 1. On a terminal, the problem and its carets are bold red. Each stream decides for itself, so `bencat x.torrent > out.txt` still shows a red error. Use `-C` to force color on both and `-M` (or `NO_COLOR`) to turn it off.
