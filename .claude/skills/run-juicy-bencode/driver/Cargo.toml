@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 juicy_bencode = { path = "../../../.." }
+nom = "8"

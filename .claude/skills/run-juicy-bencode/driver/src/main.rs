@@ -1,63 +1,64 @@
-//! Agent driver for juicy_bencode: feed it bencode, it prints what each public parser makes of it.
+//! Agent driver for juicy_bencode: feed it bencode, it prints what `decode` (default) or one of the
+//! nom-style parsers (--as) makes of it, and on failure the `{:#}` error report plus its Debug.
 //!
-//!   bdecode [--as dict|list|str|num|any] [--owned] [--pretty] <bencode literal>
+//!   bdecode [--as any|value|dict|list|str|num] [--owned] [--pretty] <bencode literal>
 //!   bdecode [...] --file <path>      (e.g. a .torrent)
 //!   bdecode [...] -                  (read stdin)
 //!   bdecode --hostile                (built-in adversarial cases; exits 1 if any panics or parses)
 //!
-//! Exit codes: 0 parsed with no trailing bytes, 2 parse error, 3 parsed but bytes left over, 64 usage.
+//! Exit codes: 0 parsed with no trailing bytes, 2 parse error, 3 bytes left over after the value, 64 usage.
 
 use juicy_bencode::*;
 use std::io::Read;
 use std::process::exit;
 
-fn show_rest(rest: &[u8]) -> i32 {
-    if rest.is_empty() {
-        0
-    } else {
-        println!("trailing: {} bytes: {:?}", rest.len(), String::from_utf8_lossy(&rest[..rest.len().min(64)]));
-        3
+fn show_value(v: BencodeItemView<'_>, owned: bool, pretty: bool) -> String {
+    match (owned, pretty) {
+        (true, true) => format!("{:#?}", v.into_owned()),
+        (true, false) => format!("{:?}", v.into_owned()),
+        (false, true) => format!("{v:#?}"),
+        (false, false) => format!("{v:?}"),
     }
 }
 
+fn show_error(e: &DecodeError, nom_flavor: &str) -> i32 {
+    println!("err{nom_flavor}: {e:#}");
+    println!("debug: {e:?}");
+    if matches!(e.kind(), ErrorKind::TrailingBytes { .. }) { 3 } else { 2 }
+}
+
 fn run(kind: &str, owned: bool, pretty: bool, input: &[u8]) -> i32 {
-    let fmt = |s: String, alt: String| if pretty { alt } else { s };
     macro_rules! report {
         ($res:expr, $fmt:expr) => {
             match $res {
                 Ok((rest, v)) => {
                     println!("ok: {}", $fmt(v));
-                    show_rest(rest)
+                    if rest.is_empty() {
+                        0
+                    } else {
+                        println!("trailing: {} bytes: {:?}", rest.len(), String::from_utf8_lossy(&rest[..rest.len().min(64)]));
+                        3
+                    }
                 }
-                Err(e) => {
-                    println!("err: {:?}", e.map_input(|i: &[u8]| String::from_utf8_lossy(&i[..i.len().min(32)]).into_owned()));
-                    2
-                }
+                Err(nom::Err::Error(e)) => show_error(&e, " (nom Error, alt may backtrack)"),
+                Err(nom::Err::Failure(e)) => show_error(&e, " (nom Failure)"),
+                Err(nom::Err::Incomplete(_)) => unreachable!("complete parsers"),
             }
         };
     }
     match kind {
-        "dict" => report!(parse_bencode_dict(input), |d| {
-            let v = BencodeItemView::Dictionary(d);
-            if owned { let o = v.into_owned(); fmt(format!("{:?}", o), format!("{:#?}", o)) } else { fmt(format!("{:?}", v), format!("{:#?}", v)) }
-        }),
-        "list" => report!(parse_bencode_list(input), |l| {
-            let v = BencodeItemView::List(l);
-            if owned { let o = v.into_owned(); fmt(format!("{:?}", o), format!("{:#?}", o)) } else { fmt(format!("{:?}", v), format!("{:#?}", v)) }
-        }),
+        "any" => match decode(input) {
+            Ok(v) => {
+                println!("ok: {}", show_value(v, owned, pretty));
+                0
+            }
+            Err(e) => show_error(&e, ""),
+        },
+        "value" => report!(parse_bencode_value(input), |v| show_value(v, owned, pretty)),
+        "dict" => report!(parse_bencode_dict(input), |d| show_value(BencodeItemView::Dictionary(d), owned, pretty)),
+        "list" => report!(parse_bencode_list(input), |l| show_value(BencodeItemView::List(l), owned, pretty)),
         "str" => report!(parse_bencode_string(input), |s: &[u8]| format!("{:?}", String::from_utf8_lossy(s))),
         "num" => report!(parse_bencode_num(input), |n: &[u8]| String::from_utf8_lossy(n).into_owned()),
-        // there's no public single-value entry point, so dispatch on the leading byte
-        "any" => match input.first() {
-            Some(b'd') => run("dict", owned, pretty, input),
-            Some(b'l') => run("list", owned, pretty, input),
-            Some(b'i') => run("num", owned, pretty, input),
-            Some(b'0'..=b'9') => run("str", owned, pretty, input),
-            _ => {
-                println!("err: input does not start with d/l/i/digit");
-                2
-            }
-        },
         _ => {
             eprintln!("unknown --as {kind}");
             64
@@ -74,23 +75,19 @@ fn hostile() -> i32 {
         ("200k nested lists", deep_list),
         ("200k nested dicts", deep_dict),
         ("string length past input", b"d1:a999999999:xe".to_vec()),
+        ("string length past usize", b"99999999999999999999999:x".to_vec()),
         ("unterminated dict", b"d1:a".to_vec()),
         ("leading zero int", b"li03ee".to_vec()),
         ("negative zero", b"li-0ee".to_vec()),
+        ("unsorted keys", b"d1:bi1e1:ai2ee".to_vec()),
+        ("duplicate keys", b"d1:ai1e1:ai2ee".to_vec()),
+        ("trailing bytes", b"i1ei2e".to_vec()),
     ];
     let mut bad = 0;
     for (name, input) in cases {
-        let r = std::panic::catch_unwind(|| {
-            let d = parse_bencode_dict(&input).is_err();
-            let l = parse_bencode_list(&input).is_err();
-            match input[0] {
-                b'd' => d,
-                _ => l,
-            }
-        });
-        match r {
-            Ok(true) => println!("PASS  {name}: rejected"),
-            Ok(false) => { println!("FAIL  {name}: accepted"); bad += 1 }
+        match std::panic::catch_unwind(|| decode(&input).map(|_| ())) {
+            Ok(Err(e)) => println!("PASS  {name}: {e}"),
+            Ok(Ok(())) => { println!("FAIL  {name}: accepted"); bad += 1 }
             Err(_) => { println!("FAIL  {name}: PANIC"); bad += 1 }
         }
     }
@@ -116,7 +113,7 @@ fn main() {
         }
     }
     let Some(input) = input else {
-        eprintln!("usage: bdecode [--as dict|list|str|num|any] [--owned] [--pretty] (<literal> | --file <path> | -) | --hostile");
+        eprintln!("usage: bdecode [--as any|value|dict|list|str|num] [--owned] [--pretty] (<literal> | --file <path> | -) | --hostile");
         exit(64)
     };
     exit(run(&kind, owned, pretty, &input));

@@ -24,8 +24,11 @@ cargo build
 cargo test
 ```
 
-The suite has 29 unit tests in `src/lib.rs`. There are no doc-tests or
-integration tests.
+The suite has 38 unit tests in `src/lib.rs` and 2 doc-tests (`decode` and
+the crate docs). There are no integration tests.
+`every_error_names_the_offending_byte_and_its_path` lists every `ErrorKind`
+with its exact offset and path. Add a row there when you add a kind or change
+where one points.
 
 ## Run (agent path): `bdecode`
 
@@ -36,23 +39,29 @@ integration tests.
 
 | Form | What it does |
 |---|---|
-| `bdecode '<literal>'` | Parses the literal. The parser is picked by the first byte: `d` dict, `l` list, `i` num, a digit string. |
-| `bdecode --file path.torrent` | Parses a file. |
+| `bdecode '<literal>'` | Runs `decode`, which must consume the whole input. |
+| `bdecode --file path.torrent` | Decodes a file. |
 | `printf 'd1:k3:\x00\xffae' \| bdecode -` | Reads stdin. Use this for binary or non-UTF-8 bytes. |
-| `--as dict\|list\|str\|num` | Forces one public parser, e.g. `parse_bencode_dict`. |
+| `--as value\|dict\|list\|str\|num` | Runs one nom-style `parse_bencode_*` parser instead. It leaves trailing bytes and labels each error as nom `Error` (can backtrack) or `Failure` (committed). |
 | `--owned` | Converts through `into_owned()` and prints `BencodeItem` instead of the borrowed view. |
 | `--pretty` | Prints with `{:#?}`, one node per line. |
-| `bdecode --hostile` | Runs built-in adversarial cases (i64 overflow, 200k-deep lists/dicts, a huge declared string length, leading zero, `-0`, unterminated input) under `catch_unwind`. Prints PASS/FAIL per case and exits 1 if any case panics or is accepted. |
+| `bdecode --hostile` | Runs built-in adversarial cases through `decode` under `catch_unwind`: i64 overflow, 200k-deep lists/dicts, huge declared string lengths, leading zero, `-0`, unterminated input, unsorted and duplicate keys, trailing bytes. Prints PASS with the one-line error, or FAIL, per case, and exits 1 if any case panics or is accepted. |
 
-Exit codes: `0` means parsed with no trailing bytes, `2` a parse error
-(prints `err: <nom error>`), `3` parsed but bytes are left over (prints
-`trailing: N bytes`), and `64` a usage error.
+Exit codes: `0` means parsed, `2` a parse error, `3` bytes left over after
+the value, and `64` a usage error.
 
-Example of the error and trailing-bytes output:
+On failure it prints the `{:#}` report, then the `Debug` form. This is the
+fastest way to see what a change to error reporting looks like:
 
 ```bash
-.claude/skills/run-juicy-bencode/bdecode 'd1:ai1eeJUNK'   # exit 3, trailing: 4 bytes: "JUNK"
-.claude/skills/run-juicy-bencode/bdecode 'li03ee'         # exit 2, err: Error(Error { input: "i03ee", code: Tag })
+.claude/skills/run-juicy-bencode/bdecode 'd4:infod6:lengthi03eee'
+# err: integer has a leading zero at byte 17 in `info.length`
+#
+#     d4:infod6:lengthi03eee
+#                      ^
+# debug: DecodeError { kind: LeadingZero, offset: 17, path: "info.length" }
+.claude/skills/run-juicy-bencode/bdecode 'i1ei2e'                     # exit 3, TrailingBytes { count: 3 }
+.claude/skills/run-juicy-bencode/bdecode --as value 'i1ei2e'          # exit 3, ok: Integer(1), trailing: 3 bytes
 ```
 
 To get a realistic `.torrent` without network access, write one with Python.
@@ -78,25 +87,30 @@ If you add a new public function, add a `--as` arm for it in
 
 ## Gotchas
 
-- **The README's TL;DR is wrong.** `parse_bencode_dict(text)?` does not
-  give you a `BencodeItemView`. Every parser returns nom's
-  `IResult<&[u8], T>`, i.e. `(remaining, value)`, and the dict parser's value
-  is a raw `BTreeMap`, not wrapped in `BencodeItemView::Dictionary`. Callers
-  must check that `remaining` is empty; otherwise trailing garbage is
-  silently accepted (bdecode's exit 3).
-- **There is no public "parse any value" entry point.** `bencode_value` is
-  private, which is why bdecode dispatches on the first byte itself.
-- **Nested errors lose their cause.** An i64 overflow deep inside a dict
-  surfaces as `Error { input: "1:ai9999…", code: Tag }` at the *outer* key,
-  not as `TooLarge`. `alt`/`many0` backtrack the recoverable `Err::Error`. Only
-  the nesting cap uses `Err::Failure`, so it is the only error that keeps its
-  position and its `TooLarge` code.
-- **Nesting is capped at exactly `MAX_NESTING` (128) levels.** 129 fail
-  with `Failure(... code: TooLarge)`. The list and dict parsers must match
-  their `l`/`d` tag *before* `Nesting::enter`: `alt` probes for a list or
-  dict at every value, including on the closing `e`, so taking a level before
-  the tag matches makes the cap one short. `nesting_cap_is_exactly_max_nesting`
-  guards this.
+- **Internals are hand-written, not nom combinators.** Bencode is decided by
+  its first byte, so `value`/`integer`/`byte_string`/`list`/`dict` in
+  `src/lib.rs` return a private `Fail`, and the public functions convert it to
+  `DecodeError`. A `Fail` records `at`, the bytes left to the end of input, not
+  an offset. Every slice is a suffix of the original, so `resolve(input)`
+  computes the offset at the outermost call. Don't slice off the end of
+  `input` inside the parsers, or offsets go wrong.
+- **Paths are built while the error unwinds.** `Fail::within` pushes the
+  innermost segment first, and `resolve` reverses the order. `within` also clears
+  `soft`: anything inside a container is a committed nom `Failure`. Only a
+  wrong *first* byte at a public entry point gives a recoverable nom `Error`,
+  so `alt((parse_bencode_dict, parse_bencode_list))` works without masking
+  real errors.
+- **`DecodeError::offset` is relative to the slice passed in.** Calling
+  `parse_bencode_list(&buf[3..])` gives offsets from `buf[3]`.
+- **Nesting is capped at exactly `MAX_NESTING` (128) levels.** Depth is
+  passed down as a parameter. `list`/`dict` match their `l`/`d` byte
+  *before* `enter`, or the cap ends up one short.
+- **`decode` is strict by design.** Unsorted and duplicate dict keys are
+  errors (`UnsortedKey`, `DuplicateKey`), as are bytes after the value.
+- **`{}` must stay one line.** It goes into logs and error chains. The
+  snippet and caret appear only with `{:#}`. The caret column counts `\xNN`
+  escapes as 4 columns and `…` as 1. If you change the escaping, check it with
+  a binary key (`printf 'd3:k\xff\x01i03ee' | bdecode -`).
 - **The `juicy_bencode` entry at the crate root is a symlink to the crate
   itself** (untracked). Tools that follow symlinks (`find -L`, `fd -L`,
   `rg -L`) will loop; leave following off.
