@@ -1,0 +1,15 @@
+[package]
+name = "bencat"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Internal-Compiler-Error/juicy_bencode"
+authors = ["Internal Compiler Error"]
+description = "Pretty-print and query bencode (.torrent files), like jq"
+keywords = ["bencode", "torrent", "bittorrent", "cli", "jq"]
+categories = ["command-line-utilities", "encoding"]
+readme = "README.md"
+
+[dependencies]
+juicy_bencode = { path = "..", version = "0.4" }
+clap = { version = "4.6", features = ["derive"] }

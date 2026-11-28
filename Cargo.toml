@@ -1,6 +1,6 @@
 [package]
 name = "juicy_bencode"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Internal-Compiler-Error/juicy_bencode"
@@ -13,3 +13,10 @@ exclude = [".claude/", ".idea/"]
 
 [dependencies]
 nom = "8"
+
+[workspace]
+members = ["bencat"]
+# so a plain `cargo test` / `cargo run --bin bencat` at the root covers both crates
+default-members = [".", "bencat"]
+# the skill's driver is a standalone crate under .claude/
+exclude = [".claude"]

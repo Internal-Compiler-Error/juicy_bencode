@@ -4,7 +4,7 @@
 A little parser for [bencode](https://www.bittorrent.org/beps/bep_0003.html#bencoding) using the Nom library. **Nom eats input 
 byte by byte, and bencode is such juicy input!**
 
-The crate provides `decode` for a whole blob, plus nom parsers for individual bencode items.
+The crate provides a `Decoder` whose `decode` method takes a whole blob, plus nom parsers (its `parse_bencode_*` methods) for individual bencode items.
 
 # TL; DR
 You have a bencoded blob containing the torrent information for totally legal files, 
@@ -17,15 +17,18 @@ You have a bencoded blob containing the torrent information for totally legal fi
 //     Dictionary(BTreeMap<&'a [u8], BencodeItemView<'a>>),
 // }
 
-use juicy_bencode::{decode, BencodeItemView};
+use juicy_bencode::{BencodeItemView, Decoder};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the library uses byte slices
     let text: &[u8] = &std::fs::read("totally-legal.torrent")?;
     // now you can do totally legal things with the info!
-    let parsed_tree: BencodeItemView = decode(text)?;
+    let parsed_tree: BencodeItemView = Decoder::new().decode(text)?;
     Ok(())
 }
 ```
+
+# Strict by default, lenient when peers aren't
+`Decoder::new()` follows the specification to the letter. uTorrent / BitTorrent mainline peers send extension handshakes with unsorted dict keys. `Decoder::new().allow_unsorted_keys(true)` accepts those and keeps every other rule, including the one against duplicate keys.
 
 # Errors that tell you what went wrong
 A `DecodeError` names the byte, the dict keys and list indices leading to it, and what was expected. `{}` prints one line, and `{:#}` also shows where:
@@ -39,24 +42,10 @@ integer has a leading zero at byte 17 in `info.length`
 
 Match on `err.kind()`, which returns an `ErrorKind` such as `LeadingZero`, `UnsortedKey { key, previous }` or `UnexpectedEof { expected }`, to handle specific errors in code. Use `err.offset()` and `err.path()` to find where.
 
-# `bencat`: pretty-print bencode from the shell
-The crate ships a small `jq .`-style printer:
+# `bencat`: pretty-print and query bencode from the shell
+The [`bencat`](bencat/) crate in this repository is a `jq`-style tool built on this library:
 
 ```sh
-cargo install juicy_bencode
-bencat some.torrent           # or: curl … | bencat
+cargo install bencat
+bencat .info.name some.torrent
 ```
-
-```text
-{
-  "announce": "http://tracker.example/announce",
-  "info": {
-    "length": 12,
-    "name": "hello.txt",
-    "piece length": 16384,
-    "pieces": <20 bytes 2259 6363 b3de 40b0 6f98 1fb8 5d82 312e 8c0e d511>
-  }
-}
-```
-
-Byte strings that are UTF-8 text print as JSON strings. Anything else prints as hex, cut to 32 bytes unless you pass `--full`. Output is colored like jq when stdout is a terminal. Invalid input prints the caret report above to stderr and exits 1. On a terminal, the problem and its carets are bold red. Each stream decides for itself, so `bencat x.torrent > out.txt` still shows a red error. Use `-C` to force color on both and `-M` (or `NO_COLOR`) to turn it off.

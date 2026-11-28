@@ -1,7 +1,7 @@
 //! Agent driver for juicy_bencode: feed it bencode, it prints what `decode` (default) or one of the
 //! nom-style parsers (--as) makes of it, and on failure the `{:#}` error report plus its Debug.
 //!
-//!   bdecode [--as any|value|dict|list|str|num] [--owned] [--pretty] <bencode literal>
+//!   bdecode [--as any|value|dict|list|str|num] [--owned] [--pretty] [--lenient] <bencode literal>
 //!   bdecode [...] --file <path>      (e.g. a .torrent)
 //!   bdecode [...] -                  (read stdin)
 //!   bdecode --hostile                (built-in adversarial cases; exits 1 if any panics or parses)
@@ -27,7 +27,7 @@ fn show_error(e: &DecodeError, nom_flavor: &str) -> i32 {
     if matches!(e.kind(), ErrorKind::TrailingBytes { .. }) { 3 } else { 2 }
 }
 
-fn run(kind: &str, owned: bool, pretty: bool, input: &[u8]) -> i32 {
+fn run(d: Decoder, kind: &str, owned: bool, pretty: bool, input: &[u8]) -> i32 {
     macro_rules! report {
         ($res:expr, $fmt:expr) => {
             match $res {
@@ -47,18 +47,18 @@ fn run(kind: &str, owned: bool, pretty: bool, input: &[u8]) -> i32 {
         };
     }
     match kind {
-        "any" => match decode(input) {
+        "any" => match d.decode(input) {
             Ok(v) => {
                 println!("ok: {}", show_value(v, owned, pretty));
                 0
             }
             Err(e) => show_error(&e, ""),
         },
-        "value" => report!(parse_bencode_value(input), |v| show_value(v, owned, pretty)),
-        "dict" => report!(parse_bencode_dict(input), |d| show_value(BencodeItemView::Dictionary(d), owned, pretty)),
-        "list" => report!(parse_bencode_list(input), |l| show_value(BencodeItemView::List(l), owned, pretty)),
-        "str" => report!(parse_bencode_string(input), |s: &[u8]| format!("{:?}", String::from_utf8_lossy(s))),
-        "num" => report!(parse_bencode_num(input), |n: &[u8]| String::from_utf8_lossy(n).into_owned()),
+        "value" => report!(d.parse_bencode_value(input), |v| show_value(v, owned, pretty)),
+        "dict" => report!(d.parse_bencode_dict(input), |d| show_value(BencodeItemView::Dictionary(d), owned, pretty)),
+        "list" => report!(d.parse_bencode_list(input), |l| show_value(BencodeItemView::List(l), owned, pretty)),
+        "str" => report!(d.parse_bencode_string(input), |s: &[u8]| format!("{:?}", String::from_utf8_lossy(s))),
+        "num" => report!(d.parse_bencode_num(input), |n: &[u8]| String::from_utf8_lossy(n).into_owned()),
         _ => {
             eprintln!("unknown --as {kind}");
             64
@@ -85,7 +85,7 @@ fn hostile() -> i32 {
     ];
     let mut bad = 0;
     for (name, input) in cases {
-        match std::panic::catch_unwind(|| decode(&input).map(|_| ())) {
+        match std::panic::catch_unwind(|| Decoder::new().decode(&input).map(|_| ())) {
             Ok(Err(e)) => println!("PASS  {name}: {e}"),
             Ok(Ok(())) => { println!("FAIL  {name}: accepted"); bad += 1 }
             Err(_) => { println!("FAIL  {name}: PANIC"); bad += 1 }
@@ -97,10 +97,12 @@ fn hostile() -> i32 {
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     let (mut kind, mut owned, mut pretty, mut input) = ("any".to_string(), false, false, None::<Vec<u8>>);
+    let mut decoder = Decoder::new();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--as" => kind = args.next().unwrap_or_default(),
             "--owned" => owned = true,
+            "--lenient" => decoder = decoder.allow_unsorted_keys(true),
             "--pretty" => pretty = true,
             "--hostile" => exit(hostile()),
             "--file" => input = Some(std::fs::read(args.next().expect("--file needs a path")).expect("read file")),
@@ -113,8 +115,8 @@ fn main() {
         }
     }
     let Some(input) = input else {
-        eprintln!("usage: bdecode [--as any|value|dict|list|str|num] [--owned] [--pretty] (<literal> | --file <path> | -) | --hostile");
+        eprintln!("usage: bdecode [--as any|value|dict|list|str|num] [--owned] [--pretty] [--lenient] (<literal> | --file <path> | -) | --hostile");
         exit(64)
     };
-    exit(run(&kind, owned, pretty, &input));
+    exit(run(decoder, &kind, owned, pretty, &input));
 }
