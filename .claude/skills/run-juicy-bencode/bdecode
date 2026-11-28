@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Builds (incrementally) and runs the driver against the working-tree juicy_bencode.
+here="$(cd "$(dirname "$0")" && pwd)"
+exec cargo run -q --manifest-path "$here/driver/Cargo.toml" -- "$@"

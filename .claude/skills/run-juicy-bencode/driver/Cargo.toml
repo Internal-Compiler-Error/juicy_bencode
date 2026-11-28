@@ -1,0 +1,8 @@
+[package]
+name = "bdecode"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+juicy_bencode = { path = "../../../.." }
