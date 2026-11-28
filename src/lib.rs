@@ -77,20 +77,21 @@ pub fn parse_bencode_string(input: &[u8]) -> IResult<&[u8], &[u8]> {
 /// Although the functions are exposed directly, it's unsuitable to be used directly in most cases,
 /// it's provided for quick and dirty convenience only.
 pub fn parse_bencode_list(input: &[u8]) -> IResult<&[u8], Vec<BencodeItemView<'_>>> {
+    let (rest, _) = tag("l").parse(input)?;
     let _nested = Nesting::enter(input)?;
-    let list_elems = many0(bencode_value);
 
-    delimited(tag("l"), list_elems, tag("e")).parse(input)
+    terminated(many0(bencode_value), tag("e")).parse(rest)
 }
 
 /// Main entry for the parser (for all practical purposes, a blob of bencode is consist of key value
 /// pairs). It parses out a bencode dictionary, bencode places no restriction on the homogeneity of
 /// dictionary pairs.
 pub fn parse_bencode_dict(input: &[u8]) -> IResult<&[u8], BTreeMap<&[u8], BencodeItemView<'_>>> {
+    let (rest, _) = tag("d").parse(input)?;
     let _nested = Nesting::enter(input)?;
     let key_value = many0(pair(parse_bencode_string, bencode_value));
 
-    let (remaining, key_value_pairs) = delimited(tag("d"), key_value, tag("e")).parse(input)?;
+    let (remaining, key_value_pairs) = terminated(key_value, tag("e")).parse(rest)?;
 
     let dict = key_value_pairs
         .into_iter()
@@ -304,6 +305,17 @@ mod tests {
             "ordinary nesting is fine"
         );
         assert!(super::parse_bencode_dict(b"d1:ai9223372036854775807ee").is_ok());
+    }
+
+    #[test]
+    fn nesting_cap_is_exactly_max_nesting() {
+        let lists = |n| [vec![b'l'; n], vec![b'e'; n]].concat();
+        assert!(super::parse_bencode_list(&lists(super::MAX_NESTING)).is_ok());
+        assert!(super::parse_bencode_list(&lists(super::MAX_NESTING + 1)).is_err());
+
+        let dicts = |n| [b"d1:a".repeat(n - 1), b"de".to_vec(), vec![b'e'; n - 1]].concat();
+        assert!(super::parse_bencode_dict(&dicts(super::MAX_NESTING)).is_ok());
+        assert!(super::parse_bencode_dict(&dicts(super::MAX_NESTING + 1)).is_err());
     }
 
     use super::*;
