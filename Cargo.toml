@@ -6,6 +6,8 @@ license = "MIT"
 repository = "https://github.com/Internal-Compiler-Error/juicy_bencode"
 authors = ["Internal Compiler Error"]
 description = "A little parser for bencode using the Nom library"
+# agent tooling and editor settings, not part of the crate
+exclude = [".claude/", ".idea/"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
